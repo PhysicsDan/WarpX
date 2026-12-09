@@ -23,6 +23,7 @@ enum struct CollisionType { DeuteriumTritiumToNeutronHeliumFusion,
                             ProtonBoronToAlphasFusion,
                             Bremsstrahlung,
                             DSMC,
+                            ElectronImpactIonization,
                             PairwiseCoulomb,
                             LinearBreitWheeler,
                             LinearCompton,
@@ -47,6 +48,38 @@ namespace BinaryCollisionUtils{
 
     CollisionType get_collision_type (const std::string& collision_name,
                                       MultiParticleContainer const * mypc);
+
+    /**
+     * \brief Species involved in an ``electron_impact_ionization`` collision
+     */
+    struct ImpactIonizationSpecies
+    {
+        //! Species of the incident electrons (the projectiles)
+        std::string projectile;
+        //! Species of the ions that are ionized (the targets), whose ionization level is
+        //! increased
+        std::string target;
+        //! Species of the ejected electrons
+        std::string product_electron;
+    };
+
+    /**
+     * \brief For an ``electron_impact_ionization`` collision, return the species involved, after
+     * checking that they are consistent with this collision type.
+     *
+     * The target is an ion species with ``do_field_ionization = 1`` (which provides the
+     * ionization level of the ions and their element), and the projectile is an electron
+     * species; the two species in ``<collision_name>.species`` can be given in any order.
+     * The ejected electrons are added to ``<collision_name>.product_species`` if it is
+     * specified, and to the ``ionization_product_species`` of the ion species otherwise.
+     *
+     * @param[in] collision_name the name of the collision
+     * @param[in] mypc pointer to the MultiParticleContainer
+     * @return the species involved in the collision
+     */
+    ImpactIonizationSpecies
+    get_impact_ionization_species (const std::string& collision_name,
+                                   MultiParticleContainer const * mypc);
 
     /**
      * \brief Parse the list of scattering processes of a ``dsmc`` or ``background_mcc``
