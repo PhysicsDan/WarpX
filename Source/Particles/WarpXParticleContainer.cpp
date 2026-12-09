@@ -2250,6 +2250,45 @@ WarpXParticleContainer::GetDebyeLength (int lev)
     int const ng = 0;
     auto debye_length = std::make_unique<amrex::MultiFab>(ba, dm, ncomps, ng);
 
+    // For a species with field ionization, the charge of each macroparticle is the charge of
+    // the species times its ionization level Z, so that n*q^2 is replaced by q^2 times the sum
+    // of w*Z^2/dV over the macroparticles of the cell (in particular, neutral atoms do not
+    // contribute to the screening). This sum of w*Z^2 is deposited here.
+    std::unique_ptr<amrex::MultiFab> particle_number_Z2;
+    if (do_field_ionization) {
+        particle_number_Z2 = std::make_unique<amrex::MultiFab>(ba, dm, ncomps, ng);
+        particle_number_Z2->setVal(0._rt);
+
+        const auto plo = Geom(lev).ProbLoArray();
+        const auto dxi = Geom(lev).InvCellSizeArray();
+
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+        for (WarpXParIter pti(*this, lev); pti.isValid(); ++pti)
+        {
+            const long np = pti.numParticles();
+            auto& tile = pti.GetParticleTile();
+            auto ptd = tile.getParticleTileData();
+            amrex::ParticleReal const * wp = pti.GetAttribs(PIdx::w).dataPtr();
+            int const * ion_lev = pti.GetiAttribs("ionizationLevel").dataPtr();
+
+            amrex::Array4<amrex::Real> const& NZ2_array = particle_number_Z2->array(pti);
+
+            // amrex::For: iterations scatter-add into shared cells (no SIMD pragma, see issue #7097)
+            amrex::For(np,
+                [=] AMREX_GPU_DEVICE (long ip) {
+                    // Get position in AMReX convention to calculate corresponding index.
+                    const auto p = WarpXParticleContainer::ParticleType(ptd, ip);
+                    const auto [ii, jj, kk] = getParticleCell(p, plo, dxi).dim3();
+
+                    auto const Z = static_cast<amrex::Real>(ion_lev[ip]);
+                    amrex::Gpu::Atomic::AddNoRet(&NZ2_array(ii, jj, kk),
+                                                 static_cast<amrex::Real>(wp[ip])*Z*Z);
+                });
+        }
+    }
+
     auto const rmass = static_cast<amrex::Real>(m_mass);
     auto const rcharge = static_cast<amrex::Real>(m_charge);
     amrex::Real const Aconst = PhysConst::epsilon_0/(rcharge*rcharge);
@@ -2273,12 +2312,27 @@ WarpXParticleContainer::GetDebyeLength (int lev)
         amrex::Array4<amrex::Real> const& num_array = particle_number.array(mfi);
         amrex::Array4<amrex::Real> const& temp_array = temperature.array(mfi);
         amrex::Array4<amrex::Real> const& debye_array = debye_length->array(mfi);
+        amrex::Array4<amrex::Real const> NZ2_array;
+        if (particle_number_Z2) { NZ2_array = particle_number_Z2->const_array(mfi); }
 
         amrex::ParallelFor(box,
             [=] AMREX_GPU_DEVICE (int i, int j, int k) {
 
+                // A Debye length of 0 means that this species does not contribute to the
+                // screening in this cell
                 amrex::Real const N = num_array(i,j,k);  // number of particles
-                if (N == 0._rt) { return; }
+                if (N == 0._rt) {
+                    debye_array(i,j,k) = 0._rt;
+                    return;
+                }
+
+                // Number of particles weighted by the square of their charge in units of the
+                // charge of the species (equal to N for a species without field ionization)
+                amrex::Real const NZ2 = NZ2_array.ok() ? NZ2_array(i,j,k) : N;
+                if (NZ2 == 0._rt) {
+                    debye_array(i,j,k) = 0._rt;
+                    return;
+                }
 
                 amrex::Real const T = temp_array(i,j,k)*PhysConst::q_e;  // temp_array is in eV
 
@@ -2302,6 +2356,8 @@ WarpXParticleContainer::GetDebyeLength (int lev)
                 // Calculate number density
                 amrex::Real const n = N/(dV*volume_factor);
                 amrex::Real const R = 1.0_rt/std::cbrt(4.0_rt/3.0_rt*MathConst::pi*n); // atomic spacing [m]
+                // Number density weighted by the square of the charge
+                amrex::Real const nZ2 = NZ2/(dV*volume_factor);
 
                 // compute the fermi energy. Should only be used for fermions such as
                 // electrons and ions with an odd number of nucleons, but its easiest just
@@ -2311,7 +2367,7 @@ WarpXParticleContainer::GetDebyeLength (int lev)
                                        std::pow(3.0_rt*MathConst::pi*MathConst::pi*n, 2.0_rt/3.0_rt)*PhysConst::hbar;
 
                 // Debye length squared
-                amrex::Real const LDe_sq = std::max(Aconst*(T + 2.0_rt/3.0_rt*EF)/n, R*R); // [m^2]
+                amrex::Real const LDe_sq = std::max(Aconst*(T + 2.0_rt/3.0_rt*EF)/nZ2, R*R); // [m^2]
 
                 debye_array(i,j,k) = std::sqrt(LDe_sq);
 
