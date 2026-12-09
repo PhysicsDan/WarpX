@@ -20,8 +20,8 @@
 #include <cmath>
 
 /**
- * \brief Computes the momenta of the particles that result from the ionization of a target (an
- * ion) by a projectile (an electron): the scattered projectile, the ionized target and the
+ * \brief Computes the momenta of the particles that result from the ionization of a target by a
+ * projectile (an electron or an ion): the scattered projectile, the ionized target and the
  * ejected electron.
  *
  * The calculation is done in the rest frame of the target. The ionized subshell is selected

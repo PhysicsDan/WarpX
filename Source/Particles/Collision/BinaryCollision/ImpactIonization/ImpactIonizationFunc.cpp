@@ -26,6 +26,7 @@ ImpactIonizationFunc::ImpactIonizationFunc (
 
     auto const species = BinaryCollisionUtils::get_impact_ionization_species(collision_name, mypc);
     m_target_species = &mypc->GetParticleContainerFromName(species.target);
+    m_exe.m_atomic_target = species.atomic_target;
 
     const amrex::ParmParse pp_collision_name(collision_name);
     pp_collision_name.query("split_macroparticles", m_exe.m_split_macroparticles);

@@ -28,13 +28,15 @@
 #include <string>
 
 /**
- * \brief This functor performs the ionization of a target species (ions) by the impact of a
- *  projectile species (electrons) within a single cell. Particles of the projectile species (first
+ * \brief This functor performs the ionization of a target species by the impact of a projectile
+ *  species (electrons or ions) within a single cell. Particles of the projectile species (first
  *  species) and of the target species (second species) are paired with each other and, for each
  *  pair, a stochastic process determines whether the target is ionized by the projectile.
  *
- *  The target is an ion species with an ionization level, which can be ionized successively up to
- *  the bare nucleus. The cross sections are computed for each occupied subshell of the target (see
+ *  The target can be atomic (an ion species with an ionization level, which can be ionized
+ *  successively up to the bare nucleus) or, for ion projectiles, molecular (a species without
+ *  ionization level, which can be ionized once and is then converted to another species).
+ *  The cross sections are computed for each occupied subshell of the target (see
  *  ImpactIonizationAtomicData). The rate of ionization events of a pair follows the
  *  pairwise algorithm of Higginson et al., Journal of Computational Physics 388, 439-453 (2019),
  *  which is also used for nuclear fusion and DSMC collisions, and which supports macroparticles
@@ -57,10 +59,12 @@
  *    min(w1, w2)/w1 and to the target with the probability min(w1, w2)/w2. When an event is
  *    applied to the projectile, its momentum is updated (it loses the binding energy of the
  *    ionized subshell and the kinetic energy of the ejected electron); when it is applied to the
- *    target, its recoil momentum is applied, its ionization level is increased by one, and an
- *    electron of the weight of the target is created in ImpactIonizationCreationFunc. The
- *    energy and the momentum are conserved on average, and the number of macroparticles only
- *    increases by one per ionization of a target macroparticle.
+ *    target, its recoil momentum is applied, its ionization level is increased by one (for a
+ *    molecular target, the macroparticle is instead removed and replaced by a macroparticle of
+ *    the product ion species in ImpactIonizationCreationFunc), and an electron of the weight of
+ *    the target is created in ImpactIonizationCreationFunc. The energy and the momentum are
+ *    conserved on average, and the number of macroparticles only increases by one per ionization
+ *    of a target macroparticle.
  */
 class ImpactIonizationFunc
     : public CollisionFuncBase
@@ -104,7 +108,8 @@ public:
          * particles, but instead fills p_mask and the weight of the products, which are used
          * later on when creating the products. When the macroparticles are not split, the
          * momenta of the colliding particles and the ionization level of the targets are updated
-         * here, and p_mask and p_product_data are used to create the ejected electrons.
+         * here (the ionized molecular targets are removed), and p_mask and p_product_data are
+         * used to create the ejected electrons (and the product ions of molecular targets).
          *
          * @param[in] I1s,I2s is the start index for I1,I2 (inclusive).
          * @param[in] I1e,I2e is the stop index for I1,I2 (exclusive).
@@ -160,8 +165,10 @@ public:
             amrex::ParticleReal * const AMREX_RESTRICT u2y = soa_2.m_rdata[PIdx::uy];
             amrex::ParticleReal * const AMREX_RESTRICT u2z = soa_2.m_rdata[PIdx::uz];
             uint64_t* AMREX_RESTRICT idcpu2 = soa_2.m_idcpu;
-            // Ionization level of the targets
-            int* AMREX_RESTRICT ion_level = soa_2.m_runtime_idata[m_ionization_level_comp];
+            // Ionization level of atomic targets (molecular targets have no ionization level,
+            // and their only charge state is 0)
+            int* AMREX_RESTRICT ion_level = m_atomic_target ?
+                soa_2.m_runtime_idata[m_ionization_level_comp] : nullptr;
 
             // Number of macroparticles of each species
             index_type const NI1 = I1e - I1s;
@@ -188,7 +195,7 @@ public:
                 index_type const j1 = I1[i1];
                 index_type const j2 = I2[i2];
                 p_mask[pair_index] = index_type(0);
-                int charge_state = ion_level[j2];
+                int charge_state = m_atomic_target ? ion_level[j2] : 0;
 
                 // do not check for collision if a particle's weight was
                 // reduced to zero from a previous collision
@@ -227,7 +234,13 @@ public:
                                 | (static_cast<index_type>(initial_level) << mask_level_shift);
                             p_pair_reaction_weight[pair_index] = w2[j2];
                             p_product_data[pair_index] = static_cast<amrex::ParticleReal>(E_first);
-                            ion_level[j2] = charge_state;
+                            if (m_atomic_target) {
+                                ion_level[j2] = charge_state;
+                            } else {
+                                // The ionized molecular target is replaced by a macroparticle of
+                                // the product ion species, in ImpactIonizationCreationFunc
+                                idcpu2[j2] = amrex::ParticleIdCpus::Invalid;
+                            }
                         }
                     }
                 }
@@ -367,7 +380,9 @@ public:
         bool m_computeSpeciesDensities = false;
         bool m_need_product_data = true;
 
-        // Index of the ionization level in the runtime integer attributes of the targets
+        // Whether the target is atomic (with an ionization level) or molecular
+        bool m_atomic_target = true;
+        // Index of the ionization level in the runtime integer attributes of atomic targets
         int m_ionization_level_comp = 0;
         // Whether the colliding macroparticles are split in each ionization event
         bool m_split_macroparticles = false;
@@ -380,15 +395,17 @@ public:
 
     /**
      * \brief Returns the executor of this functor.
-     * The index of the ionization level attribute of the targets is only known once the
+     * The index of the ionization level attribute of an atomic target is only known once the
      * ionization module of the target species has been initialized, which happens after
      * this functor is constructed. It is therefore set here.
      */
     [[nodiscard]] Executor executor (int /*lev*/, amrex::MFIter const& /*mfi*/) const
     {
         Executor exe = m_exe;
-        exe.m_ionization_level_comp = m_target_species->GetIntCompIndex("ionizationLevel")
-                                      - WarpXParticleContainer::NArrayInt;
+        if (exe.m_atomic_target) {
+            exe.m_ionization_level_comp = m_target_species->GetIntCompIndex("ionizationLevel")
+                                          - WarpXParticleContainer::NArrayInt;
+        }
         return exe;
     }
 

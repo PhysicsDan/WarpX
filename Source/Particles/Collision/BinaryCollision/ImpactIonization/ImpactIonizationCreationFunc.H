@@ -32,14 +32,15 @@
  * \brief This functor creates the particles that result from impact ionization events, and
  * sets their properties (position, momentum, weight and ionization level).
  * The product slots are, in that order: the projectile species, the species of the ionized
- * targets (the target species itself) and the species of the ejected electrons.
+ * targets (the target species itself for an atomic target, and the product ion species for a
+ * molecular target) and the species of the ejected electrons.
  *
  * When the macroparticles are split, each ionization event between a projectile and a target,
  * of weight p_pair_reaction_weight (which has already been subtracted from the weight of both
  * colliding macroparticles), creates three new macroparticles of that weight:
  *  - Slot 0: the scattered projectile, created at the position of the projectile.
- *  - Slot 1: the ionized target, created at the position of the target, with its ionization
- *    level increased by one.
+ *  - Slot 1: the ionized target, created at the position of the target (for an atomic target,
+ *    its ionization level is increased by one).
  *  - Slot 2: the ejected electron, created at the position of the target, which ensures local
  *    charge conservation.
  * The momenta are computed with ImpactIonizationInitializeMomentum, which conserves the energy
@@ -48,7 +49,9 @@
  * When the macroparticles are not split, the projectiles and the targets have already been
  * updated by ImpactIonizationFunc, and the ejected electrons are created (slot 2), at the
  * position of the target and with the weight of the target, one for each ionization of the
- * target. Their momenta are sampled with ImpactIonizationEjectedMomentum.
+ * target. Their momenta are sampled with ImpactIonizationEjectedMomentum. For a molecular target,
+ * which has been removed by ImpactIonizationFunc, a macroparticle of the product ion species is
+ * also created (slot 1), with the position, momentum and weight of the target.
  */
 class ImpactIonizationCreationFunc
 {
@@ -140,17 +143,19 @@ public:
             amrex::Scan::Type::exclusive, amrex::Scan::retSum);
 
         // When the macroparticles are split, each ionization event creates one particle in
-        // each product slot; otherwise, only the ejected electrons (slot 2) are created.
+        // each product slot; otherwise, only the ejected electrons (slot 2) and, for a
+        // molecular target, the product ions (slot 1) are created.
         // Note that the colliding species are also product species, so that some of the
         // tiles below are those of the colliding species (and the same tile can appear twice
         // if the ejected electrons are added to the projectile species). The tiles are
         // resized one after the other, and products_np keeps track of the positions at which
         // the new particles of each product slot are stored.
         bool const split_macroparticles = m_split_macroparticles;
+        bool const atomic_target = m_atomic_target;
         amrex::Vector<int> num_added_vec(m_num_product_species, 0);
         for (int i = 0; i < m_num_product_species; i++)
         {
-            if (split_macroparticles || i == 2) {
+            if (split_macroparticles || i == 2 || (i == 1 && !atomic_target)) {
                 num_added_vec[i] = static_cast<int>(n_new);
             }
             products_np[i] = tile_products[i]->numParticles();
@@ -189,9 +194,10 @@ public:
         ImpactIonization::AtomicData const atomic_data = m_atomic_data.data();
         EjectedElectronEnergyModel const ejected_electron_energy_model =
             m_ejected_electron_energy_model;
-        // Ionization level of the targets
-        int const ion_level_comp =
-            pc_products[1]->GetIntCompIndex("ionizationLevel") - WarpXParticleContainer::NArrayInt;
+        // Ionization level of atomic targets (the charge state of molecular targets is 0)
+        int const ion_level_comp = atomic_target ?
+            pc_products[1]->GetIntCompIndex("ionizationLevel") - WarpXParticleContainer::NArrayInt
+            : 0;
 
         amrex::ParallelForRNG(n_total_pairs,
         [=] AMREX_GPU_DEVICE (int i, amrex::RandomEngine const& engine) noexcept
@@ -230,7 +236,8 @@ public:
                 soa_ion.m_rdata[PIdx::w][idx_ion] = weight;
                 soa_ejected.m_rdata[PIdx::w][idx_ejected] = weight;
 
-                int const charge_state = soa_2.m_runtime_idata[ion_level_comp][i2];
+                int const charge_state = atomic_target ?
+                    soa_2.m_runtime_idata[ion_level_comp][i2] : 0;
                 double binding_energy;
                 ImpactIonizationInitializeMomentum(
                     atomic_data, charge_state,
@@ -246,6 +253,14 @@ public:
                     soa_ejected.m_rdata[PIdx::uz][idx_ejected],
                     binding_energy, engine);
             } else {
+                // For a molecular target, the product ion takes the place of the target, which
+                // was removed (it is ionized at most once per collision step)
+                if (!atomic_target) {
+                    auto const idx_ion = static_cast<int>(products_np_data[1] + p_offsets[i]);
+                    auto& soa_ion = soa_products_data[1];
+                    copy_species2[1](soa_ion, soa_2, i2, idx_ion, engine);
+                    soa_ion.m_rdata[PIdx::w][idx_ion] = weight;
+                }
                 // The target was ionized n_created times, starting from this ionization level
                 auto const initial_level = static_cast<int>(p_mask[i] >> mask_level_shift);
                 auto const E_kin = static_cast<double>(p_product_data[i]);
@@ -274,11 +289,11 @@ public:
                                                  *pc_products[i], start_index, stop_index);
         }
 
-        // When the macroparticles are split, set the ionization level of the new targets to
-        // that of the targets they come from, plus one. (This is done after the default
+        // When the macroparticles are split, set the ionization level of the new atomic targets
+        // to that of the targets they come from, plus one. (This is done after the default
         // initialization of the runtime attributes, which sets the ionization level of new
         // particles to the initial ionization level.)
-        if (split_macroparticles) {
+        if (split_macroparticles && atomic_target) {
             int const ion_level_index = pc_products[1]->GetIntCompIndex("ionizationLevel");
             int* AMREX_RESTRICT ion_level =
                 tile_products[1]->GetStructOfArrays().GetIntData(ion_level_index).dataPtr();
@@ -299,6 +314,9 @@ public:
 private:
     // Number of product species: projectiles, ionized targets and ejected electrons
     int m_num_product_species = 3;
+
+    // Whether the target is atomic (with an ionization level) or molecular
+    bool m_atomic_target = true;
 
     // Whether the colliding macroparticles are split in each ionization event
     bool m_split_macroparticles = false;

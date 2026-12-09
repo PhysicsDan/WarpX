@@ -81,7 +81,7 @@ CollisionHandler::CollisionHandler(MultiParticleContainer const * const mypc)
                     collision_names[i], mypc
                 );
         }
-        else if (type == "electron_impact_ionization") {
+        else if (type == "electron_impact_ionization" || type == "ion_impact_ionization") {
             allcollisions[i] =
                 std::make_unique<BinaryCollision<ImpactIonizationFunc,
                                                  ImpactIonizationCreationFunc>>(
